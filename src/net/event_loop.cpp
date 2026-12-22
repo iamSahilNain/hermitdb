@@ -128,8 +128,30 @@ bool EventLoop::flush(Connection& conn) {
   return true;
 }
 
+void EventLoop::hold(Connection& conn) {
+  if (conn.holding()) return;
+  conn.hold_replies();
+  held_fds_.push_back(conn.fd());
+}
+
+void EventLoop::commit_and_release() {
+  if (held_fds_.empty()) return;
+  static const std::string kFailed = resp::error("MISCONF persistence failed; restart required");
+  const bool durable = commit_();
+  for (const int fd : held_fds_) {
+    auto it = conns_.find(fd);
+    // Closed during the batch, or closed and its number reused by an accept.
+    if (it == conns_.end() || !it->second->holding()) continue;
+    if (durable) it->second->release_replies();
+    else it->second->replace_held_replies(kFailed);
+    flush(*it->second);
+  }
+  held_fds_.clear();
+}
+
 bool EventLoop::handle_readable(Connection& conn) {
   const int fd = conn.fd();
+  if (commit_) hold(conn);
   std::size_t read_this_event = 0;
 
   for (;;) {
@@ -160,7 +182,7 @@ bool EventLoop::handle_readable(Connection& conn) {
     return false;
   }
 
-  return flush(conn);
+  return commit_ ? true : flush(conn);
 }
 
 int64_t EventLoop::run_due_ticks(int64_t now_ms) {
@@ -232,9 +254,13 @@ LoopStatus EventLoop::run() {
         if (!handle_readable(conn)) continue;  // destroyed; conn is dangling
       }
       if (ev & EPOLLOUT) {
-        if (!flush(conn)) continue;
+        // The same event can carry EPOLLIN, so the buffer may already end in
+        // replies that are not durable. Send it with the rest of the batch.
+        if (commit_) hold(conn);
+        else if (!flush(conn)) continue;
       }
     }
+    commit_and_release();
 
     run_due_ticks(steady_ms());
 

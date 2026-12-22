@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
     if (replayed > 0) logging::info("replayed %zu wal record(s)", replayed);
 
     if (wal->open_for_append() != persist::WalStatus::kOk) return 1;
+    wal->enable_group_commit();
     logging_wal = wal.get();
     dispatcher.set_wal(wal.get());
     logging::info("persistence on: %s", cfg.wal_path().c_str());
@@ -121,10 +122,19 @@ int main(int argc, char** argv) {
     if (dispatcher.shutdown_requested()) loop.stop();
     return reply;
   });
+  if (wal) {
+    loop.set_commit([&] {
+      if (wal->commit() == persist::WalStatus::kOk) return true;
+      dispatcher.report_persistence_failure();
+      loop.stop();
+      return false;
+    });
+  }
   loop.add_tick([&] {
     expiry.active_cycle(/*budget_us=*/1000);
     if (wal && !dispatcher.persistence_failed() &&
-        wal->tick_fsync(clock.wall_ms()) != persist::WalStatus::kOk)
+        (wal->commit() != persist::WalStatus::kOk ||
+         wal->tick_fsync(clock.wall_ms()) != persist::WalStatus::kOk))
       dispatcher.report_persistence_failure();
     if (dispatcher.persistence_failed()) loop.stop();
   }, /*interval_ms=*/100);

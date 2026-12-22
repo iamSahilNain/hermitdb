@@ -64,8 +64,10 @@ flowchart LR
   recovery. Detected log write or sync failures stop the server from continuing
   to acknowledge writes. Failed operations are not rolled back in memory.
 - **Threading:** `--threads=N` starts N reactors over one shared keyspace.
-  Parsing and socket I/O run outside the mutex; command execution, reply
-  construction, and WAL work are serialized inside it.
+  Parsing, socket I/O, and WAL writes run outside the mutex; command execution
+  and reply construction are serialized inside it.
+- **Group commit:** each batch of commands is written and synced to the log once,
+  and its replies are sent only after that sync.
 
 ## Supported commands
 

@@ -18,6 +18,8 @@ constexpr std::size_t kReplayChunk = 64 * 1024;
 // Replay must accept anything append() could legally have written, so the
 // parser cap here is the file's own scale, not the network's.
 constexpr std::size_t kReplayFrameCap = 512u << 20;
+// One huge batch should not pin its buffer for the life of the process.
+constexpr std::size_t kMaxIdleBuffer = 4u << 20;
 
 // write() is allowed to be short even for regular files (signals, ENOSPC
 // partial). Anything less than "all of it" is a torn record.
@@ -40,6 +42,7 @@ Wal::Wal(Options opts) : opts_(std::move(opts)) {}
 
 Wal::~Wal() {
   if (fd_ >= 0) {
+    commit();  // evictions logged after the last batch are still buffered
     if (dirty_) ::fsync(fd_);
     ::close(fd_);
   }
@@ -90,21 +93,55 @@ WalStatus Wal::open_for_append() {
 WalStatus Wal::append(const protocol::Command& cmd) {
   if (fd_ < 0) return WalStatus::kIoError;
   const std::string record = encode(cmd);
-  if (!write_all(fd_, record.data(), record.size())) {
-    logging::error("wal write failed: %s", std::strerror(errno));
+  {
+    std::lock_guard<std::mutex> buf(buf_mu_);
+    pending_ += record;
+    appended_.fetch_add(1, std::memory_order_release);
+  }
+  return group_commit_ ? WalStatus::kOk : commit();
+}
+
+WalStatus Wal::commit() {
+  // Everything the caller has executed, or observed through a read, was
+  // appended before this load, so covering `target` covers its replies.
+  const std::uint64_t target = appended_.load(std::memory_order_acquire);
+  if (committed_.load(std::memory_order_acquire) >= target) return WalStatus::kOk;
+
+  std::lock_guard<std::mutex> leader(commit_mu_);
+  // Whoever held the lock before us may have flushed our records with theirs.
+  if (committed_.load(std::memory_order_relaxed) >= target) return WalStatus::kOk;
+  if (failed_ || fd_ < 0) return WalStatus::kIoError;
+
+  std::uint64_t upto = 0;
+  {
+    std::lock_guard<std::mutex> buf(buf_mu_);
+    writing_.swap(pending_);
+    upto = appended_.load(std::memory_order_relaxed);
+  }
+  const bool written = write_all(fd_, writing_.data(), writing_.size());
+  if (!written) logging::error("wal write failed: %s", std::strerror(errno));
+  writing_.clear();
+  if (writing_.capacity() > kMaxIdleBuffer) writing_.shrink_to_fit();
+  if (written) dirty_ = true;
+
+  // A failed write may have left a torn record, and a failed fsync may have
+  // dropped dirty pages while marking them clean. Neither can be retried.
+  if (!written || (opts_.policy == FsyncPolicy::kAlways && fsync_now() != WalStatus::kOk)) {
+    failed_ = true;
     return WalStatus::kIoError;
   }
-  dirty_ = true;
-  if (opts_.policy == FsyncPolicy::kAlways) return fsync_now();
+  committed_.store(upto, std::memory_order_release);
   return WalStatus::kOk;
 }
 
 WalStatus Wal::tick_fsync(int64_t now_ms) {
   if (opts_.policy != FsyncPolicy::kEverySec) return WalStatus::kOk;
+  std::lock_guard<std::mutex> lock(commit_mu_);
   if (!dirty_ || fd_ < 0) return WalStatus::kOk;
   if (now_ms - last_fsync_ms_ < 1000) return WalStatus::kOk;
   const WalStatus st = fsync_now();
   if (st == WalStatus::kOk) last_fsync_ms_ = now_ms;
+  else failed_ = true;
   return st;
 }
 

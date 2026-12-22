@@ -28,9 +28,9 @@ ShardStatus ShardedServer::start_and_run() {
   ExpiryManager expiry(db, clock);
   CommandDispatcher dispatcher(db, expiry, clock);
 
-  // The one lock. Everything that touches the keyspace, the TTL table, or the
-  // WAL takes it, including command reply encoding and synchronous WAL I/O.
-  // Socket I/O and parsing stay outside.
+  // The one lock. Everything that touches the keyspace or the TTL table takes
+  // it, including command reply encoding and appending to the WAL's buffer.
+  // Socket I/O, parsing and the WAL's write/fsync stay outside.
   std::mutex keyspace_mu;
 
   std::unique_ptr<persist::Wal> wal;
@@ -68,6 +68,7 @@ ShardStatus ShardedServer::start_and_run() {
       return ShardStatus::kFatalError;
     }
     if (wal->open_for_append() != persist::WalStatus::kOk) return ShardStatus::kFatalError;
+    wal->enable_group_commit();
     logging_wal = wal.get();
     dispatcher.set_wal(wal.get());
   }
@@ -96,17 +97,30 @@ ShardStatus ShardedServer::start_and_run() {
       if (dispatcher.shutdown_requested()) stop_all();
       return reply;
     });
+    if (wal) {
+      lp->set_commit([&keyspace_mu, &wal, &dispatcher, &stop_all] {
+        if (wal->commit() == persist::WalStatus::kOk) return true;
+        std::lock_guard<std::mutex> guard(keyspace_mu);
+        dispatcher.report_persistence_failure();
+        stop_all();
+        return false;
+      });
+    }
     // Background maintenance runs on exactly one loop. Running it on all of
     // them would multiply the work and the lock traffic without expiring a
     // single extra key.
     if (i == 0) {
       lp->add_tick(
           [&keyspace_mu, &expiry, &wal, &clock, &dispatcher, &stop_all] {
+            {
+              std::lock_guard<std::mutex> guard(keyspace_mu);
+              expiry.active_cycle(/*budget_us=*/1000);
+            }
+            // Disk I/O happens without the keyspace lock.
+            const bool logged = !wal || (wal->commit() == persist::WalStatus::kOk &&
+                                         wal->tick_fsync(clock.wall_ms()) == persist::WalStatus::kOk);
             std::lock_guard<std::mutex> guard(keyspace_mu);
-            expiry.active_cycle(/*budget_us=*/1000);
-            if (wal && !dispatcher.persistence_failed() &&
-                wal->tick_fsync(clock.wall_ms()) != persist::WalStatus::kOk)
-              dispatcher.report_persistence_failure();
+            if (!logged) dispatcher.report_persistence_failure();
             if (dispatcher.persistence_failed()) stop_all();
           },
           /*interval_ms=*/100);

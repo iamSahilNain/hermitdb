@@ -49,6 +49,8 @@ class EventLoop {
   // Executes one parsed command; returns the RESP-encoded reply bytes.
   using CommandHandler = std::function<std::string(const protocol::Command&)>;
   using TickFn = std::function<void()>;
+  // Makes the batch just executed durable. Returns false if it could not.
+  using CommitFn = std::function<bool()>;
 
   EventLoop(Listener& listener, const Config& cfg);
   ~EventLoop();
@@ -57,6 +59,11 @@ class EventLoop {
 
   void set_handler(CommandHandler handler) { handler_ = std::move(handler); }
   void add_tick(TickFn fn, int64_t interval_ms) { ticks_.emplace_back(std::move(fn), interval_ms); }
+
+  // With a commit function set, the replies of one epoll batch are held until
+  // it returns, then sent together (group commit). Without one, each
+  // connection is answered as soon as its commands have run.
+  void set_commit(CommitFn commit) { commit_ = std::move(commit); }
 
   LoopStatus run();
   void stop() { stop_requested_ = true; }
@@ -82,12 +89,15 @@ class EventLoop {
   // Pushes as much of outbuf as the kernel will take. Sets EPOLLOUT interest
   // when bytes remain. Returns false if the connection died.
   bool flush(Connection& conn);
+  void hold(Connection& conn);
+  void commit_and_release();
   void close_connection(int fd);
   int64_t run_due_ticks(int64_t now_ms);
 
   Listener& listener_;
   const Config& cfg_;
   CommandHandler handler_;
+  CommitFn commit_;
   std::vector<std::pair<TickFn, int64_t>> ticks_;
   // Atomic because CP5 runs one of these per thread and a SHUTDOWN arriving on
   // any of them stops all the others. The loops notice within one epoll_wait
@@ -103,6 +113,7 @@ class EventLoop {
   // batch may still name one, and by then the number could belong to a fresh
   // accept. Skip those events rather than touching the wrong connection.
   std::vector<int> closed_this_batch_;
+  std::vector<int> held_fds_;  // connections waiting for commit_ in this batch
   // ==== END CHECKPOINT 2 ====
 };
 

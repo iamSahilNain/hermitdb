@@ -1,6 +1,8 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 
 #include "protocol/resp_parser.h"
@@ -53,7 +55,22 @@ class Wal {
   Wal& operator=(const Wal&) = delete;
 
   WalStatus open_for_append();
+  // Writes through (and syncs, under kAlways) unless group commit is enabled,
+  // in which case the record is only buffered until the next commit().
   WalStatus append(const protocol::Command& cmd);
+
+  // GROUP COMMIT. One fsync per command makes the disk the limit: every client
+  // waits for every other client's flush. Buffering a whole epoll batch and
+  // flushing it once keeps the same promise for a fraction of the syncs,
+  // provided the caller holds the batch's replies until commit() returns kOk.
+  // Call before serving traffic; not switchable afterwards.
+  void enable_group_commit() { group_commit_ = true; }
+  // Makes every record appended before this call as durable as the policy asks
+  // (written, plus fsynced under kAlways). Safe from any thread and must be
+  // called WITHOUT the keyspace lock: one thread flushes for all the waiters,
+  // while the others keep executing commands. After a failure it never
+  // succeeds again for records that were not already committed.
+  WalStatus commit();
   // Drives kEverySec from the event-loop tick; no-op under other policies.
   WalStatus tick_fsync(int64_t now_ms);
   WalStatus replay(const std::function<void(const protocol::Command&)>& fn);
@@ -80,12 +97,24 @@ class Wal {
   // in "What I'd build next", not here.
   std::string dir() const;
   std::string snapshot_path() const;
-  WalStatus fsync_now();
+  WalStatus fsync_now();  // caller holds commit_mu_
 
   Options opts_;
   int fd_ = -1;                // append fd; -1 until open_for_append()
-  int64_t last_fsync_ms_ = 0;  // kEverySec bookkeeping
-  bool dirty_ = false;         // bytes written since the last successful fsync
+  bool group_commit_ = false;
+
+  // Lock order: commit_mu_ before buf_mu_. Appenders only ever take buf_mu_, so
+  // a slow fsync never blocks command execution.
+  std::mutex buf_mu_;                    // guards pending_
+  std::string pending_;                  // encoded, not yet written
+  std::atomic<std::uint64_t> appended_{0};   // records handed to append()
+
+  std::mutex commit_mu_;                 // guards the file and the fields below
+  std::string writing_;                  // the batch being flushed
+  std::atomic<std::uint64_t> committed_{0};  // records known durable per policy
+  int64_t last_fsync_ms_ = 0;            // kEverySec bookkeeping
+  bool dirty_ = false;                   // bytes written since the last fsync
+  bool failed_ = false;                  // latched: the file's tail is unknown
   // ==== END CHECKPOINT 4 ====
 };
 

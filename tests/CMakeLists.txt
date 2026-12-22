@@ -77,10 +77,17 @@ if(Python3_FOUND)
   set_tests_properties(integration_tier1 PROPERTIES SKIP_RETURN_CODE 77)
   hermit_integration_test(integration_ttl         test_ttl.py               "checkpoint;cp3")
   hermit_integration_test(integration_kill9       test_kill9_recovery.py    "checkpoint;cp4")
+  # Needs LD_PRELOAD, so the shim is built next to the tests.
+  add_library(fsync_fault SHARED support/fsync_fault.cpp)
+  target_link_libraries(fsync_fault PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME integration_power_loss
+           COMMAND ${Python3_EXECUTABLE} ${INTEG}/test_power_loss.py
+                   $<TARGET_FILE:hermitdb> $<TARGET_FILE:fsync_fault>)
+  set_tests_properties(integration_power_loss PROPERTIES LABELS "checkpoint;cp4" TIMEOUT 120)
   hermit_integration_test(integration_incr        test_incr_concurrency.py  "checkpoint;cp5")
 endif()
 
-add_executable(wal_failure_tests unit/wal_failure_test.cpp)
+add_executable(wal_failure_tests unit/wal_failure_test.cpp unit/wal_group_commit_test.cpp)
 target_link_libraries(wal_failure_tests PRIVATE hermit_core Catch2::Catch2WithMain)
 add_test(NAME wal_failure_tests COMMAND wal_failure_tests)
 set_tests_properties(wal_failure_tests PROPERTIES LABELS "checkpoint;cp4")

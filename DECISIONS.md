@@ -6,8 +6,22 @@ These notes describe the current implementation and the trade-offs behind it.
 
 Level-triggered epoll allows the read loop to stop at its fairness budget and
 receive readiness again. One shared keyspace mutex serializes entire commands,
-including response encoding and WAL synchronization. More reactor threads do
-not guarantee more throughput; no new scaling measurement is claimed here.
+including response encoding and appending to the WAL buffer. WAL writes and
+fsyncs happen outside it. More reactor threads do not guarantee more
+throughput; no new scaling measurement is claimed here.
+
+## Group commit
+
+Profiling `--fsync=always` showed one fsync per write even though one epoll
+wakeup usually carried a command from every connected client. The log now
+buffers a batch, writes and syncs it once, and only then releases the batch's
+replies. An acknowledgment still means the write is on disk. Reads wait too: a
+GET may have seen a write that is not durable yet, so its reply is held to the
+same point. With several reactors, one thread syncs for all that are waiting.
+
+The cost is that the first client in a batch waits for the whole batch, and
+that a failed sync turns every reply in the batch into an error. The power-loss
+test cuts the log to the last synced byte and checks every promise made.
 
 ## Persistence errors
 
